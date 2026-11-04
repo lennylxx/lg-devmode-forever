@@ -22,6 +22,17 @@
 
   function el(id) { return document.getElementById(id); }
 
+  // The page is served from file://, where a successful XHR reports status 0.
+  function showVersion() {
+    var xhr = new XMLHttpRequest();
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4 || (xhr.status !== 0 && xhr.status !== 200)) return;
+      try { el('version').textContent = 'v' + JSON.parse(xhr.responseText).version; } catch (e) { /* keep blank */ }
+    };
+    xhr.open('GET', 'appinfo.json');
+    xhr.send();
+  }
+
   function fmtTime(ms) {
     if (!ms) return 'Never';
     var d = new Date(ms);
@@ -126,6 +137,7 @@
     e.preventDefault();
   });
   buttons[0].focus();
+  showVersion();
 
   request('watchdogArm', {}, function () {
     el('log').textContent = '';

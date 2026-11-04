@@ -123,7 +123,8 @@ counter is `dc0`.
 - **Token missing or invalid** — the app reports the error and does not
   toggle.
 - **Official session renewal fails** — the app reports the error and does not
-  toggle. For a startup network race, see [Session time](#session-time).
+  toggle. If the failure looks network-related, the boot check is retried once
+  networking is up; see [Session time](#session-time).
 - **Official backup or login validation fails** — the app reports the error
   and does not toggle.
 - **Enable fails after disable was processed** — dev mode may be off with a
@@ -285,12 +286,14 @@ would only re-read the same value.
   is below 168 hours (7 days), the service renews it before running the
   shutdown-counter check. At or above 168 hours, no server renewal request is
   made.
-- **Network startup race** — if that renewal fails because networking is not
-  ready, the service subscribes to
-  `com.palm.connectionmanager/getstatus`. It retries immediately when
-  `isInternetConnectionAvailable` becomes true, with one additional fallback
-  retry when the service has been running for 3 minutes. This uses no periodic
-  Activity Manager task.
+- **Network startup race** — if the boot-time renewal or a threshold-triggered
+  counter reset fails because networking is not ready (`reset api failed`,
+  timeout, or call error), the service subscribes to
+  `com.palm.connectionmanager/getstatus` and reruns the renewal and counter
+  check as soon as `isInternetConnectionAvailable` becomes true, with a
+  fallback attempt once the service has been running for 3 minutes. While the
+  failure persists it retries every minute, up to 15 attempts per boot. This
+  uses no periodic Activity Manager task.
 
 ### Resetting the counter without root
 

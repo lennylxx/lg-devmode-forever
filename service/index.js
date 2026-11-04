@@ -20,6 +20,8 @@ var SESSION_STATUS_TIMEOUT_MS = 5000;
 var SESSION_EXTEND_TIMEOUT_MS = 30000;
 var AUTO_RENEW_THRESHOLD_MINUTES = 7 * 24 * 60;
 var NETWORK_RETRY_DELAY_MS = 3 * 60 * 1000;
+var NETWORK_RETRY_INTERVAL_MS = 60 * 1000;
+var NETWORK_RETRY_MAX_ATTEMPTS = 15;
 var OFF_TIMEOUT_MS = 1000;
 var ON_TIMEOUT_MS = 5000;
 var STARTED_AT = Date.now();
@@ -37,6 +39,10 @@ var STATE_DIR = (function () {
 var STATE_FILE = STATE_DIR + '/state.json';
 var LOG_FILE = STATE_DIR + '/service.log';
 
+function uptime() {
+  try { return fs.readFileSync('/proc/uptime', 'utf8').split(' ')[0]; } catch (e) { return '?'; }
+}
+
 // The jail cannot read the system log, so also log to a rotated file.
 function log() {
   var line = '[wdg] ' + Array.prototype.map.call(arguments, function (a) {
@@ -45,7 +51,8 @@ function log() {
   console.log(line);
   try {
     try { if (fs.statSync(LOG_FILE).size > 256 * 1024) fs.renameSync(LOG_FILE, LOG_FILE + '.1'); } catch (e) { /* none */ }
-    fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + process.pid + ' ' + line + '\n');
+    fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + process.pid +
+      ' up=' + uptime() + ' ' + line + '\n');
   } catch (e) { /* never break the service */ }
 }
 
@@ -277,64 +284,90 @@ function extensionMayNeedNetworkRetry(extension) {
       !call || call.kind === 'timeout' || call.kind === 'error');
 }
 
-function scheduleNetworkRenewalRetry() {
-  if (pendingNetworkRetry) return;
-  var handle;
-  try {
-    handle = openHandle();
-  } catch (e) {
-    log('session.network-watch.failed', String(e));
-    return;
-  }
-  var call;
-  try {
-    call = handle.call('luna://com.palm.connectionmanager/getstatus',
-      JSON.stringify({ subscribe: true }));
-  } catch (e) {
-    log('session.network-watch.failed', String(e));
-    return;
-  }
-  var delay = Math.max(0, NETWORK_RETRY_DELAY_MS - (Date.now() - STARTED_AT));
-  pendingNetworkRetry = {
-    call: call,
-    timer: setTimeout(function () { runRetry('boot-delay'); }, delay)
-  };
+function toggleMayNeedNetworkRetry(result) {
+  var detail = result && result.result;
+  return !!(detail && detail.error === 'session-extend-failed' &&
+    extensionMayNeedNetworkRetry(detail.extension));
+}
 
-  function cleanup() {
-    var pending = pendingNetworkRetry;
-    pendingNetworkRetry = null;
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    try {
-      if (pending.call && typeof pending.call.cancel === 'function') pending.call.cancel();
-    } catch (e) { /* call may already be closed */ }
-  }
-
-  function runRetry(trigger) {
-    if (!pendingNetworkRetry) return;
-    if (state.toggling || state.extending) {
-      clearTimeout(pendingNetworkRetry.timer);
-      pendingNetworkRetry.timer = setTimeout(function () { runRetry(trigger); }, 5000);
-      return;
-    }
-    cleanup();
-    log('session.retry', 'trigger=' + trigger);
-    autoRenewSession(trigger, function (result) {
-      log('session.retry.done', 'trigger=' + trigger, result);
+// Session renewal followed by the counter check. Reports whether either step
+// failed in a way that a later retry with networking up could fix.
+function runStartupChecks(trigger, cb) {
+  autoRenewSession(trigger, function (renewal) {
+    check(trigger, function (result) {
+      cb(!!(renewal && renewal.extension && extensionMayNeedNetworkRetry(renewal.extension)) ||
+        toggleMayNeedNetworkRetry(result));
     });
-  }
+  });
+}
 
-  call.on('response', function (message) {
-    var response;
-    try { response = JSON.parse(message.payload()); } catch (e) { return; }
-    if (response && response.isInternetConnectionAvailable === true) {
-      runRetry('network-online');
-    }
+// Early in boot Wi-Fi is often not up yet, so resetSession fails fast with
+// "reset api failed". Retry once the connection manager reports Internet,
+// with a fallback timer, then at a fixed interval until it succeeds or the
+// attempt budget is spent.
+function scheduleNetworkRetry() {
+  if (pendingNetworkRetry) return;
+  var delay = Math.max(0, NETWORK_RETRY_DELAY_MS - (Date.now() - STARTED_AT));
+  var pending = pendingNetworkRetry = { call: null, timer: null, attempts: 0, running: false };
+  pending.timer = setTimeout(function () { runNetworkRetry('boot-delay'); }, delay);
+  try {
+    var handle = openHandle();
+    pending.call = handle.call('luna://com.palm.connectionmanager/getstatus',
+      JSON.stringify({ subscribe: true }));
+    pending.call.on('response', function (message) {
+      var response;
+      try { response = JSON.parse(message.payload()); } catch (e) { return; }
+      var wifi = response && response.wifi || {};
+      var wired = response && response.wired || {};
+      var summary = 'internet=' + (response && response.isInternetConnectionAvailable) +
+        ' wifi=' + wifi.state + '/' + wifi.onInternet + ' wired=' + wired.state + '/' + wired.onInternet;
+      if (summary !== pending.lastStatus) {
+        pending.lastStatus = summary;
+        log('network.status', summary);
+      }
+      if (response && response.isInternetConnectionAvailable === true) {
+        runNetworkRetry('network-online');
+      }
+    });
+    pending.call.on('error', function (error) {
+      log('network.watch.error', String(error && error.message || error));
+    });
+  } catch (e) {
+    log('network.watch.failed', String(e));
+  }
+  log('network.watch', 'fallbackMs=' + delay);
+}
+
+function stopNetworkRetry(reason) {
+  var pending = pendingNetworkRetry;
+  pendingNetworkRetry = null;
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  try {
+    if (pending.call && typeof pending.call.cancel === 'function') pending.call.cancel();
+  } catch (e) { /* call may already be closed */ }
+  log('network.retry.stop', reason, 'attempts=' + pending.attempts);
+}
+
+function runNetworkRetry(trigger) {
+  var pending = pendingNetworkRetry;
+  if (!pending || pending.running) return;
+  clearTimeout(pending.timer);
+  if (state.toggling || state.extending) {
+    pending.timer = setTimeout(function () { runNetworkRetry(trigger); }, 5000);
+    return;
+  }
+  pending.running = true;
+  pending.attempts++;
+  log('network.retry', 'trigger=' + trigger, 'attempt=' + pending.attempts);
+  runStartupChecks(trigger, function (again) {
+    pending.running = false;
+    if (pendingNetworkRetry !== pending) return;
+    if (!again) return stopNetworkRetry('done');
+    if (pending.attempts >= NETWORK_RETRY_MAX_ATTEMPTS) return stopNetworkRetry('gave-up');
+    pending.timer = setTimeout(function () { runNetworkRetry('interval'); },
+      NETWORK_RETRY_INTERVAL_MS);
   });
-  call.on('error', function (error) {
-    log('session.network-watch.error', String(error && error.message || error));
-  });
-  log('session.network-watch', 'fallbackMs=' + delay);
 }
 
 function autoRenewSession(trigger, cb) {
@@ -378,14 +411,12 @@ function autoRenewSession(trigger, cb) {
     state.extending = true;
     ownsExtension = true;
     extendSessionWithHandle(handle, function (extension) {
-      var retryWhenOnline = trigger === 'boot' && extensionMayNeedNetworkRetry(extension);
       finish({
         ok: extension.ok,
         action: extension.ok ? 'extended' : 'failed',
         previousRemainSession: status.remainSession,
         extension: extension
       });
-      if (retryWhenOnline) scheduleNetworkRenewalRetry();
     });
   });
 }
@@ -503,7 +534,8 @@ process.on('uncaughtException', function (err) {
 });
 
 var service = new Service(SERVICE_ID);
-log('starting', 'pid=' + process.pid);
+log('starting', 'pid=' + process.pid, 'flag=' + devModeOn(), 'tokenBytes=' + tokenBytes(), 'counter=' + readCounter(),
+  'lastToggleAt=' + (state.lastToggleAt ? new Date(state.lastToggleAt).toISOString() : 'never'));
 
 service.register('watchdogStatus', function (msg) {
   msg.respond({
@@ -568,9 +600,18 @@ service.register('watchdogArm', function (msg) {
   arm(service, function () { check('arm', function (result) { msg.respond(result); }); });
 });
 
+// The service jail cannot see the app directory, so ask the application manager.
+try {
+  callLuna(openHandle(), 'luna://com.webos.applicationManager/getAppInfo',
+    { id: SERVICE_ID.replace(/\.service$/, '') }, 5000, function (info) {
+      var appInfo = info.response && info.response.appInfo;
+      log('app', 'version=' + (appInfo && appInfo.version || '?'));
+    });
+} catch (e) { log('app', 'version=?', String(e)); }
+
 arm(service);
-autoRenewSession('boot', function () {
-  check('boot', function () {});
+runStartupChecks('boot', function (needsNetwork) {
+  if (needsNetwork) scheduleNetworkRetry();
 });
 // Without a pending timer the process exits right after start-up and the
 // jailer relaunches it every ~0.5s, so hold a no-op timer to stay resident.
