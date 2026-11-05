@@ -289,8 +289,10 @@ would only re-read the same value.
 - **Network startup race** — if the boot-time renewal or a threshold-triggered
   counter reset fails because networking is not ready (`reset api failed`,
   timeout, or call error), the service subscribes to
-  `com.palm.connectionmanager/getstatus` and reruns the renewal and counter
-  check as soon as `isInternetConnectionAvailable` becomes true, with a
+  `com.palm.connectionmanager/getstatus` through its registered service
+  handle (anonymous palmbus handles miss status pushes) and reruns the
+  renewal and counter check as soon as `isInternetConnectionAvailable`
+  becomes true, with a
   fallback attempt once the service has been running for 3 minutes. While the
   failure persists it retries every minute, up to 15 attempts per boot. This
   uses no periodic Activity Manager task.

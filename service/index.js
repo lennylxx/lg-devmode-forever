@@ -311,12 +311,12 @@ function scheduleNetworkRetry() {
   var pending = pendingNetworkRetry = { call: null, timer: null, attempts: 0, running: false };
   pending.timer = setTimeout(function () { runNetworkRetry('boot-delay'); }, delay);
   try {
-    var handle = openHandle();
-    pending.call = handle.call('luna://com.palm.connectionmanager/getstatus',
-      JSON.stringify({ subscribe: true }));
+    // Subscribe through the registered service; an anonymous palmbus handle
+    // only gets the initial response, never the later status pushes.
+    pending.call = service.subscribe('luna://com.palm.connectionmanager/getstatus',
+      { subscribe: true });
     pending.call.on('response', function (message) {
-      var response;
-      try { response = JSON.parse(message.payload()); } catch (e) { return; }
+      var response = message && message.payload;
       var wifi = response && response.wifi || {};
       var wired = response && response.wired || {};
       var summary = 'internet=' + (response && response.isInternetConnectionAvailable) +
@@ -329,8 +329,9 @@ function scheduleNetworkRetry() {
         runNetworkRetry('network-online');
       }
     });
-    pending.call.on('error', function (error) {
-      log('network.watch.error', String(error && error.message || error));
+    pending.call.on('cancel', function (message) {
+      if (pendingNetworkRetry !== pending) return;
+      log('network.watch.cancel', message && message.payload);
     });
   } catch (e) {
     log('network.watch.failed', String(e));
